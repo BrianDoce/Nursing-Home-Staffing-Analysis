@@ -1,0 +1,284 @@
+NURSING HOME STAFFING PROJECT - ISSUES LOG
+Last updated: 2026-11-16
+Covers: ingestion and staging. Add to this as marts and the dashboard are built.
+
+Each entry: what happened, the cause, the fix, and the lesson to mention in an interview.
+
+
+==============================================================================
+A. INGESTION
+==============================================================================
+
+1. Could not export the full staffing dataset from the CMS website
+   What happened: The data viewer's Export button is capped at 200 MB. One
+                  quarter of daily staffing data is about 1.3 million rows and
+                  larger than that.
+   Cause:         The viewer export is meant for filtered slices, not bulk use.
+   Fix:           Wrote a Python ingestion script that pages through the CMS
+                  API, with retries, exponential backoff, a delay between
+                  requests, resume after interruption, and a final row count
+                  check against the API's own total.
+   Lesson:        Check the size of a source before choosing how to pull it.
+                  Build ingestion so it can fail partway and recover.
+
+2. Provider Information API returned 403 Forbidden to the script
+   What happened: The ingestion script for the ratings file was refused on the
+                  first request.
+   Cause:         The server rejected the scripted request. Retrying a 403
+                  does not help, because it is a refusal and not a temporary
+                  failure. The exact reason was not confirmed.
+   Fix:           Downloaded the official bulk CSV from the dataset page, which
+                  is the route CMS provides for the full file. Did not disguise
+                  the script as a browser to get around the block.
+   Lesson:        Know which errors are worth retrying (timeouts, 429, 5xx) and
+                  which are not (403). Have a fallback source, and respect a
+                  site's access controls.
+
+3. API page size limits differ between CMS APIs
+   What happened: A request for 5,000 rows per page was rejected by the
+                  provider data API, although the staffing API used that size.
+   Fix:           Made page size a parameter and defaulted the provider script
+                  to 500.
+   Lesson:        Do not assume two APIs from the same organization behave the
+                  same way. Keep limits configurable.
+
+
+==============================================================================
+B. PIPELINE AND BUILD
+==============================================================================
+
+4. Every test failed with "table does not exist"
+   What happened: 31 of 32 tests errored. The database file existed but had no
+                  tables in it.
+   Cause:         The SQL files had been moved into sql/staging/, but the build
+                  script only looked directly inside sql/. It found no files,
+                  ran nothing, and still printed "done".
+   Fix:           Rewrote the build script to run folder by folder (staging,
+                  then marts) and to exit with an error if it finds no files.
+   Lesson:        A script that reports success after doing nothing is a bug.
+                  Make pipelines fail loudly. The clue was that the one passing
+                  test was the only one that read the raw CSV directly.
+
+5. Layer order would have broken once marts were added
+   What happened: Spotted while fixing item 4. Running folders alphabetically
+                  would run "marts" before "staging".
+   Fix:           The build script now uses an explicit layer order.
+   Lesson:        Do not rely on alphabetical order for dependencies. State the
+                  order explicitly (this is what dbt automates).
+
+6. Relative paths depended on which folder the terminal was in
+   What happened: Running scripts from the ingestion folder instead of the
+                  project root makes them look for data and the database in
+                  the wrong place, and can create a second, empty database.
+   Fix:           Anchored all paths to the script's own location.
+   Lesson:        Scripts should work from any working directory.
+
+7. File name mismatch
+   What happened: Build failed with "No files found" for
+                  data/pbj_daily_nursing_staffing.csv.
+   Cause:         The SQL said "nursing"; the real file was "nurse".
+   Fix:           Corrected the path in the staging SQL.
+   Lesson:        Read the error message literally. Keep file names in one
+                  place if possible so they cannot drift apart.
+
+8. Date format mismatch
+   What happened: Build failed: could not parse "20260401" with format
+                  "%Y-%m-%d".
+   Cause:         The source stores dates as YYYYMMDD with no dashes.
+   Fix:           Changed the format string to "%Y%m%d".
+   Lesson:        Look at the raw values before writing parsing logic. A format
+                  string must match the text exactly.
+
+9. Character encoding error in the USDA rural codes file
+   What happened: Build failed on line 5414, "Dona Ana County" (with an
+                  accented n), with "file is not utf-8 encoded".
+   Cause:         The USDA file is saved in Latin-1, not UTF-8.
+   Fix:           Added encoding = 'latin-1' to the read. Did NOT use the
+                  suggested ignore_errors option.
+   Lesson:        ignore_errors would have silently dropped every county with
+                  an accented name, and every nursing home in those counties
+                  would have lost its rural code. Fix the cause; do not
+                  suppress the error.
+
+10. Reserved words in column names (caught before delivery)
+   What happened: The USDA file has columns named Attribute and Value. With
+                  automatic name normalization, DuckDB renamed them _attribute
+                  and _value, and the SQL could not find them.
+   Fix:           Read that file without normalization and quoted the names.
+   Lesson:        Source column names can collide with SQL keywords.
+
+
+==============================================================================
+C. TESTING
+==============================================================================
+
+11. Tests only covered one of three staging tables
+   What happened: The first test suite checked the staffing table only.
+   Fix:           Added tests for the provider and rural code tables, plus
+                  checks on how the three join together.
+   Lesson:        Most data problems show up at the joins, not inside a single
+                  table. Test coverage across sources.
+
+12. Tests referenced columns that did not exist
+   What happened: 8 tests errored with "column not found".
+   Cause:         Two columns had different names in the staging tables than
+                  in the tests (county_fips vs county_fips3, ownership_category
+                  vs ownership_group).
+   Fix:           Updated the tests to match the tables.
+   Lesson:        Tests and models need a shared naming contract. Also made the
+                  test runner report a crashed test as ERROR and keep going, so
+                  one broken test cannot hide the others.
+
+13. The staging table was missing the outcome variables
+   What happened: The same test errors revealed that the provider staging
+                  table had no star ratings at all.
+   Cause:         They were left out when the staging file was written.
+   Fix:           Added overall, health inspection, quality measure and
+                  staffing ratings to staging.
+   Lesson:        The tests caught a gap that would have blocked the whole
+                  analysis. This is the best example of the tests paying off.
+
+14. A result that looked too good
+   What happened: The reconciliation check reported 0 of 14,474 facilities
+                  differing from CMS's published staffing figure.
+   Concern:       An exact zero can mean "everything matched" or "nothing was
+                  compared" (for example, if the comparison column were empty).
+   Check:         Counted non-empty values: 14,319 of 14,686 provider records
+                  carried CMS's figure. The match was real.
+   Lesson:        Be suspicious of perfect results. Verify the comparison had
+                  data in it before trusting a pass.
+
+15. A test that was too strict
+   What happened: "Rural code present and between 1 and 9" failed for 2 rows.
+   Cause:         Swains Island and Rose Island, American Samoa. Population 0,
+                  marked "Not Applicable" by USDA.
+   Fix:           Changed the test to allow a missing code when USDA marks the
+                  county not applicable.
+   Lesson:        Investigate a failing test before changing either the data or
+                  the test. Here the data was right and the rule was wrong.
+
+
+==============================================================================
+D. DATA QUALITY FINDINGS IN THE SOURCE DATA
+==============================================================================
+
+16. One facility listed under the wrong state
+   What happened: Guam Memorial Hospital Authority (CCN 655000) is listed as
+                  Hawaii (HI) in the staffing file and Guam (GU) in the
+                  provider file.
+   Effect:        One wrong value caused two findings: a state mismatch between
+                  files, and a failed join to the rural codes (which joins on
+                  state plus county).
+   Fix:           Left staging as the source reports it. In the mart, the
+                  provider file's state takes priority: coalesce(provider
+                  state, staffing state).
+   Lesson:        Government data has errors. Fix with a general rule in the
+                  right layer, not a hard-coded patch, and document it.
+
+17. Invalid facility-days (about 0.19% of 1,317,134 rows)
+   Counts:        97 days with zero residents
+                  1,392 days with residents but zero nurse hours
+                  864 days above 12 nurse hours per resident
+   Cause:         Reporting errors. CMS screens quarterly totals only, so bad
+                  daily values remain in the file.
+   Fix:           Flagged in staging (not deleted) and excluded in the marts.
+   Lesson:        Flag, count and document exclusions so anyone can see what
+                  was removed and why.
+
+18. Facilities that do not match between sources
+   Counts:        7 staffing facilities with no provider record
+                  219 provider records with no staffing data
+                  126 provider records with no health inspection rating
+                  198 provider records with no quality measure rating
+   Cause:         Staffing covers April to June 2026; the provider file is a
+                  September 2026 snapshot of active homes. Facilities open,
+                  close, or are too new to be rated.
+   Fix:           Counted and reported. About 97% of providers remain in the
+                  joined analysis.
+   Lesson:        Always measure match rates. Never let a join drop rows
+                  without knowing how many.
+
+
+==============================================================================
+E. DESIGN PITFALLS IDENTIFIED AND AVOIDED
+==============================================================================
+
+19. Circular outcome measure
+   Risk:          CMS's overall star rating is built partly from the staffing
+                  rating. Comparing staffing to overall stars partly compares
+                  staffing with itself.
+   Decision:      Use health inspection rating, quality measure rating,
+                  deficiencies and fines as outcomes instead.
+
+20. The policy being tested was repealed
+   Risk:          The 2024 federal minimum staffing rule was repealed effective
+                  February 2026, so no facility is "complying" with it.
+   Decision:      Frame the question as "facilities that would have met the
+                  standard" versus those that would not.
+
+21. Averages hiding the real pattern
+   Finding:       In a one-facility feasibility test, the home met the 3.48
+                  hour standard on quarterly average (3.95) but fell below it
+                  on all 26 weekend days (3.18).
+   Decision:      Compute weekday and weekend figures separately.
+
+22. Ratio calculation method
+   Risk:          Averaging daily hours-per-resident ratios gives a different
+                  answer from total hours divided by total residents.
+   Decision:      Sum hours, sum census, then divide. This matches CMS's
+                  method, confirmed by the reconciliation in item 14.
+
+23. Leading zeros in identifiers
+   Risk:          Provider numbers (015009) and county codes (059) lose their
+                  leading zeros if read as numbers, which silently breaks joins.
+   Decision:      Read them as text everywhere, and test the length (6 and 3).
+
+24. Correlation is not causation
+   Risk:          Well-run homes may both staff more and score better.
+   Decision:      Report associations, add controls (state, size, ownership,
+                  case mix), and state the limit plainly.
+
+
+==============================================================================
+F. OPEN ITEMS
+==============================================================================
+
+- The CMS API reported 1,303,830 rows for the latest quarter earlier on
+  2026-11-16; the downloaded file has 1,317,134. Not yet explained. Possibly a
+  different release of the file. Worth checking.
+- The 24-hour registered nurse requirement cannot be tested, because the data
+  has daily hours and not shift times.
+- Whether director of nursing and administrative nurse hours should count
+  toward the RN minimum should be confirmed against the 2024 rule text, and
+  run both ways as a sensitivity check.
+- Decide whether state-level charts include territories such as Guam.
+
+
+==============================================================================
+INTERVIEW TALKING POINTS (short versions)
+==============================================================================
+
+"Tell me about a bug you found."
+  The build script reported success after running zero SQL files (item 4). I
+  noticed because the only test that passed was the one that did not need the
+  database. I fixed the script to fail when it finds nothing.
+
+"How do you make sure your numbers are right?"
+  I reconciled my hours-per-resident calculation against the figures CMS
+  publishes for 14,319 facilities, and none differed by more than 0.25 (item
+  14). I also checked that the comparison was not passing only because the
+  column was empty.
+
+"Tell me about messy data."
+  One facility in Guam was coded as Hawaii in one federal file (item 16), which
+  broke two joins. I fixed it with a general rule in the mart layer and left
+  the staging data faithful to the source.
+
+"Tell me about a time you chose not to take a shortcut."
+  A file failed to load on one accented county name (item 9). The error message
+  offered an option to skip bad rows. That would have silently dropped counties
+  and their nursing homes, so I fixed the encoding instead.
+
+"What would you do differently?"
+  Write tests for all sources and their joins from the start (item 11), and
+  agree column names before writing tests (item 12).
