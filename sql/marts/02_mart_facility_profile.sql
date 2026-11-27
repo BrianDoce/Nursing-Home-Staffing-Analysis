@@ -24,6 +24,18 @@ SELECT
 
     -- staffing (from mart_facility_quarter)
     b.staffing_group,
+        CASE b.staffing_group
+        WHEN 'Meets all three'  THEN 1
+        WHEN 'Meets total only' THEN 2
+        WHEN 'Below total'      THEN 3
+        ELSE 4
+    END                                                       AS staffing_group_order,
+    CASE b.weekend_staffing_group
+        WHEN 'Meets all three'  THEN 1
+        WHEN 'Meets total only' THEN 2
+        WHEN 'Below total'      THEN 3
+        ELSE 4
+    END                                                       AS weekend_staffing_group_order,
     b.weekend_staffing_group,
     b.meets_total, b.meets_rn, b.meets_aide,
     b.passes_average_fails_weekend,
